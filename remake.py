@@ -1,8 +1,11 @@
 """Five helpers that let one workflow run a masked Viggle Remake on a stretch of a film, start to finish.
 
-Remake Plan    first and last film frame -> the numbers the rest of the graph needs (clip length, seconds, kept ends)
-Remake Pins    the edited frames that worked -> ref_1..ref_4, their pin positions, and the prompt with the times filled in
-Remake Paste   the redrawn clip -> back into the full film, through the mask, with soft edges and eased ends"""
+Remake Plan     first and last film frame -> the numbers the rest of the graph needs (clip length, seconds, kept ends)
+Remake Windows  a stretch of any length -> overlapping windows one Remake can do, as a plan for a loop
+Remake Window   the plan and a loop index -> that window's numbers
+Remake Pins     the edited frames that worked -> ref_1..ref_4, their pin positions, and the prompt with the times filled in
+Remake Paste    the redrawn clip -> back into the full film, through the mask, with soft edges and eased ends"""
+import json
 import math
 
 import torch
@@ -99,6 +102,9 @@ class RemakeWindows:
             raise ValueError(f"Remake Windows: longest must be 17n+5, got {longest}")
         kf_max = (longest - keep_end) // 17 * 17
         stride = kf_max - release - head - 2          # the next window's kept start lies where this one is still fully changed
+        if kf_max < 68 or stride < 17:                 # otherwise the loop below never ends, or cuts one paid window per few frames
+            raise ValueError(f"Remake Windows: keep_start {keep_start}, keep_end {keep_end} and release {release} leave too little of a {longest}-frame window "
+                             f"to redraw: each window would move on by {stride} frames, and it must be at least 17. Lower them, or raise longest.")
         if end_frame - start_frame + 1 < 51:
             raise ValueError("Remake Windows: the stretch is shorter than the shortest window can redraw (51 frames, about 2 seconds)")
         if end_frame >= total:
@@ -113,8 +119,9 @@ class RemakeWindows:
                 break
             wins.append((first, first + longest - 1))
             first = min(first + stride, end_frame - 67)
-        if wins[-1][1] >= total:
-            raise ValueError(f"Remake Windows: the last window needs film up to frame {wins[-1][1]}, but the film ends at {total - 1}. Latest end_frame that fits: about {end_frame - (wins[-1][1] - total + 1)}")
+        last = max(b for _, b in wins)
+        if last >= total:
+            raise ValueError(f"Remake Windows: the windows need film up to frame {last}, but the film ends at {total - 1}. Latest end_frame that fits: about {end_frame - (last - total + 1)}")
         plan, pins, lines = [], [], []
         for a, b in wins:
             w = _window(a, b, keep_start, keep_end, pin_seconds, release, longest, "Remake Windows", pins_per_window)
@@ -126,7 +133,6 @@ class RemakeWindows:
                          + (f", ends on edited frame {w[10]}" if w[10] >= 0 else ", ends on the film's own frame"))
         report = "\n".join(lines)
         print("[Remake Windows]\n" + report, flush=True)
-        import json
         return len(plan), json.dumps(plan), ", ".join(str(x) for x in sorted(set(pins))), report
 
 
@@ -145,9 +151,15 @@ class RemakeWindow:
     DESCRIPTION = "One window's numbers out of the plan of Remake Windows, for use inside a loop."
 
     def run(self, plan, index):
-        import json
-        w = json.loads(plan)[index]
-        return (*w[:8], w[9], w[10] if len(w) > 10 else -1)
+        # ComfyUI checks min/max only on typed-in values, not linked ones, so a negative index would quietly pick a window from the end
+        try:
+            plan = json.loads(plan)
+            if not isinstance(plan, list) or not 0 <= index < len(plan) or not isinstance(plan[index], list):
+                raise IndexError(f"index {index}, plan of {len(plan) if isinstance(plan, list) else 0} window(s)")
+            w = plan[index]
+            return (*(int(w[k]) for k in (0, 1, 2)), float(w[3]), float(w[4]), *(int(w[k]) for k in (5, 6, 7, 9)), int(w[10]) if len(w) > 10 else -1)
+        except (ValueError, TypeError, IndexError, OverflowError) as e:
+            raise ValueError(f"Remake Window: no window {index} in this plan ({e}). Connect plan from Remake Windows and index from the loop's iteration_index.") from None
 
 
 class RemakePins:
@@ -183,7 +195,10 @@ class RemakePins:
     DESCRIPTION = "Hands the edited frames to Viggle Remake Conditioning as pinned pictures, however many of them worked, and fills the times into the prompt."
 
     def run(self, images, numbers, prompt, first_frame, frames, keep_head, keep_from, release, end_image=None, end_pin=-1, looks=None):
-        nums = [int(x) for x in numbers.replace(",", " ").split()]
+        try:
+            nums = [int(x) for x in numbers.replace(",", " ").split()]
+        except ValueError:
+            raise ValueError(f"Remake Pins: numbers must be film frame numbers separated by commas, e.g. 126, 285; got {numbers[:80]!r}") from None
         if len(nums) != images.shape[0]:
             raise ValueError(f"Remake Pins: {len(nums)} numbers for {images.shape[0]} pictures")
         more = end_pin is not None and end_pin >= 0          # another window follows: stay changed to the end, and end on its first edited frame
@@ -289,13 +304,17 @@ class RemakePaste:
 
     def run(self, film, new, mask, first_frame, keep_head, keep_from, soften, ease_in, ease_out, protect_color, protect_range, shrink=0, match_color=False, refuse_grey=True, skip_flat=True, match_light=False):
         n, h, w = new.shape[0], film.shape[1], film.shape[2]
+        if first_frame < 0:            # linked values skip ComfyUI's min check; a negative start would paste into the end of the film
+            raise ValueError(f"Remake Paste: first_frame is {first_frame}; it must be 0 or more")
         if first_frame + n > film.shape[0]:
             raise ValueError(f"Remake Paste: the stretch ({first_frame} + {n} frames) runs past the film's {film.shape[0]} frames")
         if mask.shape[0] != n:
             raise ValueError(f"Remake Paste: {mask.shape[0]} mask frames for {n} new frames")
         c = protect_color.strip().lstrip("#")
-        rgb = tuple(int(c[k:k + 2], 16) for k in (0, 2, 4)) if len(c) == 6 else None
-        out = film[..., :3].clone()
+        if c and (len(c) != 6 or any(x not in "0123456789abcdefABCDEF" for x in c)):          # a typo must not silently turn the protection off
+            raise ValueError(f"Remake Paste: protect_color must be a 6-digit hex colour such as 008737, or empty for none; got {protect_color!r}")
+        rgb = tuple(int(c[k:k + 2], 16) for k in (0, 2, 4)) if c else None
+        out = film[..., :3].to("cpu", copy=True)                         # the film may arrive on the GPU; every other picture here is on the CPU
         k = shrink + 1                                                   # one pixel in from the edge, plus `shrink`
         weights, fix, grey, redrawn, flat = [], torch.zeros(n, 3), 0, 0, torch.zeros(n)
         for i in range(n):             # where the new picture goes, and how far its colour is from the film's there
