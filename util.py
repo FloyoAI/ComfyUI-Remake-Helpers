@@ -8,9 +8,10 @@ def _looks(text):
     """the planner's lines, "<film frame>: <look>" one per line, each the frame where that look begins -> {frame: look}. Anything else on a line is ignored."""
     out = {}
     for line in (text or "").splitlines():
-        m = re.match(r"^[\s>*#\-]*(?:frame\s*)?(\d+)[\s*]*[:|=—–-]+\s*(.+?)\s*$", line, re.I)
+        # (.+)$ and strip() afterwards, not \s*(.+?)\s*$: the lazy form backtracks quadratically on long runs of spaces
+        m = re.match(r"^[\s>*#\-]*(?:frame\s*)?(\d+)[\s*]*[:|=—–-]+(.+)$", line, re.I)
         if m:
-            out[int(m.group(1))] = m.group(2).rstrip("|").strip()
+            out[int(m.group(1))] = m.group(2).strip().rstrip("|").strip()
     return out
 
 
